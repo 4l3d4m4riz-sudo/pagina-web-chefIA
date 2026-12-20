@@ -22,6 +22,13 @@ if not api_key:
     except Exception:
         api_key = None
 
+pixabay_key = os.getenv("PIXABAY_API_KEY")
+if not pixabay_key:
+    try:
+        pixabay_key = st.secrets["PIXABAY_API_KEY"]
+    except Exception:
+        pixabay_key = None
+
 st.set_page_config(page_title="ChefIA", page_icon="🍳", layout="wide")
 
 CSS = """
@@ -110,6 +117,7 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
   width: 44px; height: 44px; display: flex; align-items: center; justify-content: center;
   font-size: 1.5rem; box-shadow: 0 4px 10px rgba(0,0,0,.18);
 }
+.credito-foto { font-size: .68rem; color: #9a8bb5; margin: -.45rem 0 .4rem .2rem; min-height: .8rem; }
 .receta-nombre { font-size: 1.25rem; font-weight: 800; color: #4c1d95; margin: 0 0 .25rem; }
 .receta-desc { color: #6b7280; font-size: .93rem; margin-bottom: .5rem; }
 .badge {
@@ -287,6 +295,7 @@ FORMATO DE RESPUESTA: responde ÚNICAMENTE con un JSON válido (sin texto adicio
 {"recetas": [{"nombre": "", "emoji": "🍲", "descripcion": "una frase corta", "tiempo_min": 30,
 "dificultad": "Fácil", "porciones": 2, "ingredientes": [{"nombre": "", "cantidad": ""}],
 "faltantes": ["ingredientes adicionales que el usuario NO indicó"], "pasos": ["paso 1", "paso 2"],
+"foto_busqueda": "de 2 a 4 palabras en inglés que describan el plato terminado para buscar su foto, por ejemplo: carrot curry stir fry, roasted potatoes with onion, tomato rice soup",
 "foto_wikipedia": "título EXACTO de un artículo de Wikipedia en inglés sobre el plato o su ingrediente principal, por ejemplo Carrot, Omelette, Fried rice, Potato",
 "foto_palabra": "una sola palabra en inglés del ingrediente principal",
 "higiene": "recomendación breve de higiene y cocción segura"}]}
@@ -360,13 +369,70 @@ def foto_wikipedia(titulo):
     return None
 
 
+@st.cache_data(ttl=21600, show_spinner=False)
+def foto_pixabay(consulta, clave):
+    """Busca una foto del plato en Pixabay. Devuelve (url, autor) o None."""
+    consulta = (consulta or "").strip()
+    if not consulta or not clave:
+        return None
+    if "food" not in consulta.lower():
+        consulta += " food"
+    try:
+        r = requests.get(
+            "https://pixabay.com/api/",
+            params={"key": clave, "q": consulta, "image_type": "photo", "orientation": "horizontal",
+                    "safesearch": "true", "per_page": 3},
+            timeout=6,
+        )
+        if r.status_code == 200:
+            hits = r.json().get("hits") or []
+            if hits:
+                return hits[0].get("webformatURL"), hits[0].get("user", "")
+    except Exception:
+        return None
+    return None
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def foto_commons(consulta):
+    """Busca una foto en Wikimedia Commons (sin clave). Devuelve URL o None."""
+    consulta = (consulta or "").strip()
+    if not consulta:
+        return None
+    try:
+        r = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={"action": "query", "generator": "search", "gsrsearch": f"filetype:bitmap {consulta}",
+                    "gsrnamespace": 6, "gsrlimit": 5, "prop": "imageinfo", "iiprop": "url|mime",
+                    "iiurlwidth": 640, "format": "json"},
+            headers={"User-Agent": "ChefIA/1.0 (proyecto universitario)"},
+            timeout=6,
+        )
+        if r.status_code == 200:
+            paginas = (r.json().get("query") or {}).get("pages") or {}
+            for pg in sorted(paginas.values(), key=lambda p: p.get("index", 99)):
+                info = (pg.get("imageinfo") or [{}])[0]
+                if str(info.get("mime", "")).startswith("image/jp"):
+                    return info.get("thumburl") or info.get("url")
+    except Exception:
+        return None
+    return None
+
+
 def buscar_foto(r):
-    candidatos = [str(r.get("foto_wikipedia", "")), str(r.get("foto_palabra", "")).capitalize()]
-    for c in candidatos:
+    """Devuelve (url_foto, crédito). Pixabay si hay clave; luego Commons y Wikipedia."""
+    consulta = str(r.get("foto_busqueda", ""))
+    p = foto_pixabay(consulta, pixabay_key)
+    if p and p[0]:
+        return p[0], (f"Foto: {html.escape(p[1])} · Pixabay" if p[1] else "Foto: Pixabay")
+    f = foto_commons(consulta)
+    if f:
+        return f, "Foto: Wikimedia Commons"
+    for c in (str(r.get("foto_wikipedia", "")), str(r.get("foto_palabra", "")).capitalize()):
         f = foto_wikipedia(c)
         if f:
-            return f
-    return None
+            return f, "Foto: Wikipedia"
+    return None, ""
 
 
 # ───────────────────────── Tarjetas de recetas ─────────────────────────
@@ -405,7 +471,7 @@ def agregar_a_compras(items):
 def tarjeta(r, pref, idx):
     nombre = str(r.get("nombre", "Receta"))
     emoji = html.escape(str(r.get("emoji", "🍲")))
-    foto = buscar_foto(r)
+    foto, credito = buscar_foto(r)
     capa_foto = f"url('{html.escape(foto)}')," if foto else ""
     tiempo = html.escape(str(r.get("tiempo_min", "?")))
     dificultad = html.escape(str(r.get("dificultad", "Media")))
@@ -420,6 +486,7 @@ def tarjeta(r, pref, idx):
 <div class="foto" style="background-image:{capa_foto}linear-gradient(135deg,#c4b5fd,#fbcfe8);">
   <span class="emoji-badge">{emoji}</span>
 </div>
+<div class="credito-foto">{credito}</div>
 <div class="receta-nombre">{html.escape(nombre)}</div>
 <div class="receta-desc">{html.escape(str(r.get('descripcion', '')))}</div>
 <span class="badge v">⏱ {tiempo} min</span><span class="badge">📊 {dificultad}</span><span class="badge v">🍽 {porciones} porciones</span>
@@ -600,7 +667,7 @@ with tab1:
     elif ss.texto_crudo:
         st.markdown("<div class='seccion'>🍽️ Tus recetas</div>", unsafe_allow_html=True)
         st.markdown(ss.texto_crudo)
-        st.button("🔄 Generar otras recetas", on_click=cb_regen, key="otras_txt")
+        st.button("🔄 Generar otras recetas", on_click=cb_regen, use_container_width=True, key="otras_txt")
 
 with tab2:
     if not ss.fav:
